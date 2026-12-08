@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EcoBin IA</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 24px auto; padding: 0 16px; text-align: center; }
+  video { width: 100%; background: #000; border-radius: 8px; }
+  button { font-size: 1rem; padding: 10px 18px; margin: 4px; cursor: pointer; }
+  #resultado { font-size: 1.8rem; font-weight: bold; padding: 14px; border-radius: 8px; background: #ddd; color: #222; }
+  #resultado.R { background: #1e8e3e; color: #fff; }
+  #resultado.N { background: #c5221f; color: #fff; }
+</style>
+</head>
+<body>
+<h1>EcoBin IA</h1>
+<video id="video" autoplay muted playsinline></video>
+<p id="resultado">Sin iniciar</p>
+<p id="detalle"></p>
+<p><span id="origen"></span> <a href="entrenar.html">Entrenar mi modelo</a></p>
+<button id="btnConectar">1. Conectar ESP32</button>
+<button id="btnCamara">2. Iniciar cámara</button>
+<p id="estado">ESP32 sin conectar.</p>
+<p>
+  Probar LEDs:
+  <button data-comando="R">Verde</button>
+  <button data-comando="N">Rojo</button>
+  <button data-comando="X">Apagar</button>
+</p>
+<p id="respuesta">El ESP32 aún no ha respondido.</p>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
+<script>
+// Nombres de MobileNet (ImageNet) que se consideran reciclables: plástico, vidrio, metal, papel y cartón.
+const RECICLABLES = [
+  'water bottle', 'pop bottle', 'beer bottle', 'wine bottle', 'pill bottle', 'water jug',
+  'milk can', 'beer glass', 'goblet', 'carton', 'envelope', 'book jacket',
+  'comic book', 'binder', 'menu'
+];
+const CONFIANZA_MINIMA = 0.25;  // por debajo de esto el resultado es "incierto"
+const CONFIANZA_PROPIO = 0.6;   // igual, para el modelo entrenado
+const REPETICIONES = 3;        // lecturas iguales seguidas antes de cambiar el LED
+const TEXTOS = { R: 'RECICLABLE', N: 'NO RECICLABLE', I: 'Incierto' };
+
+const $ = id => document.getElementById(id);
+let escritor = null;
+let enviado = null;
+let enviadoEn = 0;
+
+function clasificar(predicciones) {
+  const reciclable = predicciones
+    .filter(p => RECICLABLES.includes(p.className.split(',')[0]))
+    .reduce((suma, p) => suma + p.probability, 0);
+  if (reciclable >= CONFIANZA_MINIMA) return 'R';
+  return predicciones[0].probability >= CONFIANZA_MINIMA ? 'N' : 'I';
+}
+
+async function enviar(comando, forzar = false) {
+  if (!escritor) return;
+  // Se repite cada 2 s por si el ESP32 se reinició y perdió el estado.
+  if (!forzar && comando === enviado && Date.now() - enviadoEn < 2000) return;
+  try {
+    await escritor.write(new TextEncoder().encode(comando));
+    enviado = comando;
+    enviadoEn = Date.now();
+  } catch (e) {
+    escritor = null;
+    $('estado').textContent = 'Se perdió la conexión con el ESP32. Recarga la página.';
+  }
+}
+
+async function leer(puerto) {
+  // Un "framing error" (p. ej. al reiniciarse la placa) cierra el lector, pero el puerto
+  // sigue abierto y ofrece un flujo nuevo en puerto.readable.
+  while (puerto.readable) {
+    const lector = puerto.readable.getReader();
+    const decodificador = new TextDecoder();
+    let texto = '';
+    try {
+      while (true) {
+        const { value, done } = await lector.read();
+        if (done) return;
+        const lineas = (texto + decodificador.decode(value, { stream: true })).split('\n');
+        texto = lineas.pop();
+        if (lineas.length) $('respuesta').textContent = 'ESP32: ' + lineas[lineas.length - 1].trim();
+      }
+    } catch (e) {
+      console.warn('Lectura serie:', e.message);
+    } finally {
+      lector.releaseLock();
+    }
+  }
+  $('estado').textContent = 'Se perdió la conexión con el ESP32. Recarga la página.';
+}
+
+document.querySelectorAll('[data-comando]').forEach(boton => {
+  boton.onclick = () => {
+    if (!escritor) $('estado').textContent = 'Primero pulsa "Conectar ESP32".';
+    else enviar(boton.dataset.comando, true);
+  };
+});
+
+$('btnConectar').onclick = async () => {
+  if (!('serial' in navigator)) {
+    $('estado').textContent = 'Este navegador no permite puerto serie. Usa Chrome o Edge.';
+    return;
+  }
+  try {
+    const puerto = await navigator.serial.requestPort();
+    await puerto.open({ baudRate: 115200 });
+    // Con DTR y RTS apagados la placa no queda en reinicio ni en modo de carga.
+    await puerto.setSignals({ dataTerminalReady: false, requestToSend: false });
+    escritor = puerto.writable.getWriter();
+    leer(puerto).catch(e => $('estado').textContent = 'Error al leer del ESP32: ' + e.message);
+    enviado = null;
+    $('estado').textContent = 'ESP32 conectado.';
+    $('btnConectar').disabled = true;
+  } catch (e) {
+    $('estado').textContent = 'No se pudo conectar: ' + e.message;
+  }
+};
+
+// Usa el modelo entrenado en entrenar.html; si no existe, el genérico.
+async function crearClasificador() {
+  const base = await mobilenet.load({ version: 2, alpha: 1.0 });
+  const guardados = await tf.io.listModels();
+
+  if (!guardados['indexeddb://ecobin']) {
+    $('origen').textContent = 'Modelo genérico (aún no has entrenado el tuyo).';
+    return async video => {
+      const p = await base.classify(video, 5);
+      return {
+        comando: clasificar(p),
+        detalle: `Veo: ${p[0].className} (${Math.round(p[0].probability * 100)}%)`
+      };
+    };
+  }
+
+  const propio = await tf.loadLayersModel('indexeddb://ecobin');
+  $('origen').textContent = 'Modelo propio.';
+  return async video => {
+    const salida = tf.tidy(() => propio.predict(base.infer(video, true)));
+    const [r, n, nada] = await salida.data();
+    salida.dispose();
+    const maximo = Math.max(r, n, nada);
+    const comando = maximo < CONFIANZA_PROPIO || maximo === nada ? 'I' : maximo === r ? 'R' : 'N';
+    const pct = v => Math.round(v * 100) + '%';
+    return { comando, detalle: `Reciclable ${pct(r)} · No reciclable ${pct(n)} · Nada ${pct(nada)}` };
+  };
+}
+
+// Muestra desde el principio qué modelo se va a usar.
+tf.io.listModels().then(guardados => {
+  $('origen').textContent = guardados['indexeddb://ecobin']
+    ? 'Modelo propio guardado: se usará al iniciar la cámara.'
+    : 'No hay modelo propio guardado: se usará el genérico.';
+});
+
+$('btnCamara').onclick = async () => {
+  $('btnCamara').disabled = true;
+  try {
+    $('resultado').textContent = 'Cargando modelo...';
+    const analizar = await crearClasificador();
+    const video = $('video');
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: true });
+    await video.play();
+
+    let anterior = null, seguidas = 0;
+    while (true) {
+      const { comando, detalle } = await analizar(video);
+      seguidas = comando === anterior ? seguidas + 1 : 1;
+      anterior = comando;
+      if (seguidas >= REPETICIONES) {
+        $('resultado').textContent = TEXTOS[comando];
+        $('resultado').className = comando;
+        await enviar(comando);
+      }
+      $('detalle').textContent = detalle;
+      await new Promise(r => setTimeout(r, 300));
+    }
+  } catch (e) {
+    $('resultado').textContent = 'Error: ' + e.message;
+    $('btnCamara').disabled = false;
+  }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EcoBin IA - Entrenar</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 24px auto; padding: 0 16px; text-align: center; }
+  video { width: 100%; background: #000; border-radius: 8px; }
+  button { font-size: 1rem; padding: 10px 18px; margin: 4px; cursor: pointer; }
+  button:disabled { cursor: default; }
+  #estado { font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>Entrenar EcoBin IA</h1>
+<video id="video" autoplay muted playsinline></video>
+<p id="estado">Cargando modelo base...</p>
+
+<h2>1. Toma fotos con tu cámara</h2>
+<p>Cada clic toma 30 fotos en unos 6 segundos. Mueve y gira el objeto mientras tanto.
+Repite con varios objetos distintos.</p>
+<button data-clase="0" disabled>Reciclable (<span>0</span>)</button>
+<button data-clase="1" disabled>No reciclable (<span>0</span>)</button>
+<button data-clase="2" disabled>Nada: fondo vacío (<span>0</span>)</button>
+
+<h2>2. Entrena</h2>
+<button id="btnEntrenar" disabled>Entrenar y guardar</button>
+<p><a href="index.html">Volver a EcoBin IA</a></p>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
+<script>
+const RUTA_MODELO = 'indexeddb://ecobin';
+// Orden de las salidas del modelo: 0 reciclable, 1 no reciclable, 2 nada.
+const CARPETAS = [['cardboard', 'glass', 'metal', 'paper', 'plastic'], ['trash'], []];
+const MINIMO_FOTOS = 30;       // fotos de cámara por clase para poder entrenar
+const POR_CLASE = 600;         // ejemplos por clase, para que ninguna pese más que otra
+
+const $ = id => document.getElementById(id);
+const botones = [...document.querySelectorAll('[data-clase]')];
+const camara = [[], [], []];   // vectores de las fotos tomadas, por clase
+let base = null;
+let datos = null;              // vectores del dataset (se calculan una vez)
+
+const estado = texto => $('estado').textContent = texto;
+const vector = imagen => tf.tidy(() => base.infer(imagen, true).squeeze());
+const mezclar = lista => {
+  for (let i = lista.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [lista[i], lista[j]] = [lista[j], lista[i]];
+  }
+  return lista;
+};
+// Toma n elementos, repitiendo si no alcanzan.
+const completar = (lista, n) => {
+  const copia = mezclar([...lista]);
+  return Array.from({ length: n }, (_, i) => copia[i % copia.length]);
+};
+
+function habilitar(si) {
+  botones.forEach(b => b.disabled = !si);
+  $('btnEntrenar').disabled = !si || camara.some(c => c.length < MINIMO_FOTOS);
+}
+
+botones.forEach(boton => {
+  boton.onclick = async () => {
+    habilitar(false);
+    const clase = Number(boton.dataset.clase);
+    for (let i = 1; i <= 30; i++) {
+      camara[clase].push(vector($('video')));
+      boton.querySelector('span').textContent = camara[clase].length;
+      await new Promise(r => setTimeout(r, 200));
+    }
+    habilitar(true);
+  };
+});
+
+async function cargarDataset() {
+  const lista = await (await fetch('dataset/lista.json')).json();
+  const porClase = CARPETAS.map(carpetas =>
+    mezclar(carpetas.flatMap(c => lista[c].map(nombre => `dataset/${c}/${nombre}`))).slice(0, POR_CLASE));
+  const total = porClase.flat().length;
+  let hechas = 0;
+  const resultado = [];
+  for (const rutas of porClase) {
+    const vectores = [];
+    for (const ruta of rutas) {
+      const imagen = new Image();
+      imagen.src = ruta;
+      await imagen.decode();
+      vectores.push(vector(imagen));
+      if (++hechas % 25 === 0) {
+        estado(`Leyendo el dataset: ${hechas} de ${total}`);
+        await tf.nextFrame();
+      }
+    }
+    resultado.push(vectores);
+  }
+  return resultado;
+}
+
+async function entrenar(fotos) {
+  datos = datos || await cargarDataset();
+  // 1 de cada 5 fotos del dataset se aparta para medir la precisión.
+  const prueba = datos.map(v => v.filter((_, i) => i % 5 === 0));
+  const aprendizaje = datos.map(v => v.filter((_, i) => i % 5 !== 0));
+
+  const ejemplos = [], etiquetas = [];
+  fotos.forEach((propias, clase) => {
+    const deDataset = aprendizaje[clase].length ? POR_CLASE / 2 : 0;
+    const elegidos = [
+      ...(deDataset ? completar(aprendizaje[clase], deDataset) : []),
+      ...completar(propias, POR_CLASE - deDataset)
+    ];
+    ejemplos.push(...elegidos);
+    elegidos.forEach(() => etiquetas.push(clase));
+  });
+
+  const x = tf.stack(ejemplos);
+  const y = tf.tidy(() => tf.oneHot(tf.tensor1d(etiquetas, 'int32'), 3));
+  const modelo = tf.sequential({ layers: [
+    tf.layers.dense({ inputShape: [x.shape[1]], units: 64, activation: 'relu' }),
+    tf.layers.dropout({ rate: 0.4 }),
+    tf.layers.dense({ units: 3, activation: 'softmax' })
+  ] });
+  modelo.compile({ optimizer: tf.train.adam(0.0005), loss: 'categoricalCrossentropy' });
+  await modelo.fit(x, y, {
+    epochs: 20, batchSize: 32, shuffle: true,
+    callbacks: { onEpochEnd: e => estado(`Entrenando: vuelta ${e + 1} de 20`) }
+  });
+  tf.dispose([x, y]);
+
+  const precision = prueba.map((vectores, clase) => {
+    if (!vectores.length) return null;
+    const salidas = tf.tidy(() => modelo.predict(tf.stack(vectores)).argMax(1).dataSync());
+    return Math.round(100 * salidas.filter(s => s === clase).length / salidas.length);
+  });
+  return { modelo, precision };
+}
+
+$('btnEntrenar').onclick = async () => {
+  habilitar(false);
+  try {
+    const { modelo, precision } = await entrenar(camara);
+    await modelo.save(RUTA_MODELO);
+    estado(`Modelo guardado. Aciertos con fotos del dataset no usadas: ` +
+      `reciclable ${precision[0]}%, no reciclable ${precision[1]}%.`);
+  } catch (e) {
+    estado('Error: ' + e.message);
+  }
+  habilitar(true);
+};
+
+(async () => {
+  try {
+    base = await mobilenet.load({ version: 2, alpha: 1.0 });
+    $('video').srcObject = await navigator.mediaDevices.getUserMedia({ video: true });
+    await $('video').play();
+    estado('Listo. Empieza tomando fotos.');
+    habilitar(true);
+  } catch (e) {
+    estado('Error: ' + e.message);
+  }
+})();
+</script>
+</body>
+</html>
